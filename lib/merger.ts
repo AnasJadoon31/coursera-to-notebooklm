@@ -1,25 +1,50 @@
 // Transcript merging logic: combines individual video transcripts into week-level text
 
-import type { VideoTranscript, WeekTranscript } from "./types";
+import type { VideoTranscript, ReadingItem, WeekTranscript } from "./types";
 
 /**
- * Merge an array of video transcripts into a single week transcript.
- * Formats with clear video separators and a header.
+ * Merge an array of video transcripts and readings into a single week transcript.
+ * Items are sorted by index to preserve the original module sequence order.
+ * Videos are prefixed with 📺, readings with 📖.
  */
 export function mergeWeekTranscripts(
   videos: VideoTranscript[],
+  readings: ReadingItem[],
   weekLabel: string,
   courseSlug: string,
   courseName: string,
 ): WeekTranscript {
-  const sorted = [...videos].sort((a, b) => a.index - b.index);
+  const sortedVideos = [...videos].sort((a, b) => a.index - b.index);
+  const sortedReadings = [...readings].sort((a, b) => a.index - b.index);
+
+  // Merge all items into a single sequence sorted by index
+  const allItems: {
+    type: "video" | "reading";
+    index: number;
+    title: string;
+    text: string;
+  }[] = [
+    ...sortedVideos.map((v) => ({
+      type: "video" as const,
+      index: v.index,
+      title: v.title,
+      text: v.text,
+    })),
+    ...sortedReadings.map((r) => ({
+      type: "reading" as const,
+      index: r.index,
+      title: r.title,
+      text: r.text,
+    })),
+  ].sort((a, b) => a.index - b.index);
 
   const mergedParts: string[] = [`# ${courseName} — ${weekLabel}`, ""];
 
-  for (const video of sorted) {
-    mergedParts.push(`## ${video.title}`);
+  for (const item of allItems) {
+    const emoji = item.type === "video" ? "📺" : "📖";
+    mergedParts.push(`## ${emoji} ${item.title}`);
     mergedParts.push("");
-    mergedParts.push(video.text);
+    mergedParts.push(item.text);
     mergedParts.push("");
     mergedParts.push("---");
     mergedParts.push("");
@@ -31,7 +56,8 @@ export function mergeWeekTranscripts(
     weekLabel,
     courseSlug,
     courseName,
-    videos: sorted,
+    videos: sortedVideos,
+    readings: sortedReadings,
     mergedText,
     extractedAt: Date.now(),
   };
@@ -49,16 +75,54 @@ export function splitIfNeeded(
   const wordCount = weekTranscript.mergedText.split(/\s+/).length;
   if (wordCount <= maxWords) return [weekTranscript];
 
-  // Split by videos into roughly equal halves
-  const mid = Math.ceil(weekTranscript.videos.length / 2);
+  // Split all items into roughly equal halves
+  const allItems: {
+    type: "video" | "reading";
+    index: number;
+    title: string;
+    text: string;
+  }[] = [
+    ...weekTranscript.videos.map((v) => ({
+      type: "video" as const,
+      index: v.index,
+      title: v.title,
+      text: v.text,
+    })),
+    ...weekTranscript.readings.map((r) => ({
+      type: "reading" as const,
+      index: r.index,
+      title: r.title,
+      text: r.text,
+    })),
+  ].sort((a, b) => a.index - b.index);
+
+  const mid = Math.ceil(allItems.length / 2);
+  const part1Items = allItems.slice(0, mid);
+  const part2Items = allItems.slice(mid);
+
+  const part1Videos = part1Items
+    .filter((i) => i.type === "video")
+    .map((i, idx) => ({ title: i.title, text: i.text, index: idx }));
+  const part1Readings = part1Items
+    .filter((i) => i.type === "reading")
+    .map((i, idx) => ({ title: i.title, text: i.text, index: idx }));
+  const part2Videos = part2Items
+    .filter((i) => i.type === "video")
+    .map((i, idx) => ({ title: i.title, text: i.text, index: idx }));
+  const part2Readings = part2Items
+    .filter((i) => i.type === "reading")
+    .map((i, idx) => ({ title: i.title, text: i.text, index: idx }));
+
   const part1 = mergeWeekTranscripts(
-    weekTranscript.videos.slice(0, mid),
+    part1Videos,
+    part1Readings,
     `${weekTranscript.weekLabel} (Part 1)`,
     weekTranscript.courseSlug,
     weekTranscript.courseName,
   );
   const part2 = mergeWeekTranscripts(
-    weekTranscript.videos.slice(mid),
+    part2Videos,
+    part2Readings,
     `${weekTranscript.weekLabel} (Part 2)`,
     weekTranscript.courseSlug,
     weekTranscript.courseName,

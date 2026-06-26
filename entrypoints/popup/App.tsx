@@ -49,11 +49,15 @@ function App() {
 
   async function detectCourse() {
     try {
-      const [tab] = await chrome.tabs.query({
-        active: true,
-        currentWindow: true,
-      });
-      if (!tab?.id) return;
+      // Query ALL tabs and filter manually — more reliable than URL patterns
+      const allTabs = await chrome.tabs.query({});
+      const tab = allTabs.find(
+        (t) => t.url?.includes("coursera.org/learn/") || t.url?.includes("coursera.org/specializations/"),
+      );
+      if (!tab?.id) {
+        setStatusMsg("Please open a Coursera course page.");
+        return;
+      }
       setTabId(tab.id);
       const url = tab.url || "";
       const learnMatch = url.match(/\/learn\/([^/]+)/);
@@ -61,9 +65,17 @@ function App() {
       const slug = learnMatch?.[1] || specMatch?.[1] || "";
       setCourseSlug(slug);
 
-      // Load stored progress first
+      if (!slug) {
+        setStatusMsg(
+          "Could not detect course. Make sure you're on a course page.",
+        );
+        return;
+      }
+
+      // Load stored progress first, passing the slug we already know
       const stored = await chrome.runtime.sendMessage({
         type: "GET_STATUS",
+        courseSlug: slug,
       });
       const storedWeeks: ExtractionProgress[] = stored?.weeks || [];
       setInjections(stored?.injections || []);
@@ -77,17 +89,29 @@ function App() {
         if (structure?.weeks && structure.weeks.length > 0) {
           // Merge detected structure with stored progress
           const merged = structure.weeks.map(
-            (w: { label: string; videoCount: number }) => {
+            (w: {
+              label: string;
+              videoCount: number;
+              readingCount: number;
+            }) => {
               const existing = storedWeeks.find(
                 (sw) => sw.weekLabel === w.label,
               );
               if (existing) {
-                return { ...existing, totalVideos: w.videoCount };
+                // Preserve existing status (especially "done") and counts,
+                // only update the totals from structure detection
+                return {
+                  ...existing,
+                  totalVideos: w.videoCount || existing.totalVideos,
+                  totalReadings: w.readingCount || existing.totalReadings,
+                };
               }
               return {
                 weekLabel: w.label,
                 totalVideos: w.videoCount,
                 extractedVideos: 0,
+                totalReadings: w.readingCount,
+                extractedReadings: 0,
                 status: "idle" as const,
               };
             },
@@ -108,16 +132,27 @@ function App() {
         }
         if (!courseName) setCourseName(slug);
       }
-    } catch {
-      setStatusMsg("Please open a Coursera course page.");
+    } catch (err) {
+      console.error("[Popup] detectCourse error:", err);
+      setStatusMsg(
+        "Error loading course. Refresh the Coursera page and try again.",
+      );
     }
   }
 
   async function loadStatus() {
     try {
-      const resp = await chrome.runtime.sendMessage({ type: "GET_STATUS" });
-      if (resp?.weeks) setWeeks(resp.weeks);
-      if (resp?.injections) setInjections(resp.injections);
+      const resp = await chrome.runtime.sendMessage({
+        type: "GET_STATUS",
+        courseSlug,
+      });
+      // Only update if we actually got data — empty arrays mean something is wrong
+      if (resp?.weeks && resp.weeks.length > 0) {
+        setWeeks(resp.weeks);
+      }
+      if (resp?.injections && resp.injections.length > 0) {
+        setInjections(resp.injections);
+      }
     } catch {
       /* bg not ready */
     }
@@ -130,7 +165,12 @@ function App() {
       setWeeks((prev) =>
         prev.map((w) =>
           w.weekLabel === weekLabel
-            ? { ...w, status: "extracting" as const, extractedVideos: 0 }
+            ? {
+                ...w,
+                status: "extracting" as const,
+                extractedVideos: 0,
+                extractedReadings: 0,
+              }
             : w,
         ),
       );
@@ -236,12 +276,12 @@ function App() {
                       <span className="week-label">{week.weekLabel}</span>
                       <span className="week-progress">
                         {week.status === "extracting" &&
-                          `${week.extractedVideos} videos...`}
+                          `${week.extractedVideos + week.extractedReadings} items...`}
                         {week.status === "done" &&
-                          `${week.totalVideos} videos ✓`}
+                          `${week.totalVideos}📺 ${week.totalReadings}📖 ✓`}
                         {week.status === "error" && "⚠ Error"}
                         {week.status === "idle" &&
-                          `${week.totalVideos || "?"} videos`}
+                          `${week.totalVideos || "?"}📺 ${week.totalReadings || "?"}📖`}
                       </span>
                     </div>
                     <div className="week-actions">

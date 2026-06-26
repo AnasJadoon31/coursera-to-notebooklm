@@ -3,6 +3,7 @@ import { mergeWeekTranscripts, splitIfNeeded } from "@/lib/merger";
 import * as storage from "@/lib/storage";
 import type {
   VideoTranscript,
+  ReadingItem,
   WeekTranscript,
   ExtractionProgress,
   InjectionStatus,
@@ -19,13 +20,23 @@ export default defineBackground(() => {
       (async () => {
         switch (message.type) {
           case "EXTRACT_WEEK": {
-            // Don't await — fire and forget so popup doesn't block
-            handleExtractWeek(message);
+            // Await extraction so any errors are caught and reported
+            await handleExtractWeek(message).catch((err) => {
+              console.error("[Background] EXTRACT_WEEK failed:", err);
+              emit("EXTRACTION_ERROR", {
+                weekLabel: message.weekLabel,
+                error: (err as Error).message || "Extraction failed",
+              });
+            });
             sendResponse({ ack: true });
             break;
           }
           case "VIDEO_EXTRACTED": {
             await handleVideoExtracted(message);
+            break;
+          }
+          case "READING_EXTRACTED": {
+            await handleReadingExtracted(message);
             break;
           }
           case "WEEK_COMPLETE": {
@@ -46,14 +57,26 @@ export default defineBackground(() => {
             break;
           }
           case "GET_STATUS": {
-            const slug = await getCurrentCourseSlug();
+            // Use the slug from the message if provided, otherwise auto-detect
+            const slug =
+              ((message as Record<string, unknown>).courseSlug as string) ||
+              (await getCurrentCourseSlug());
+            console.log("[Background] GET_STATUS slug:", slug);
             if (slug) {
               const [p, i] = await Promise.all([
                 storage.getExtractionProgress(slug),
                 storage.getInjectionStatus(slug),
               ]);
+              console.log(
+                "[Background] GET_STATUS returning:",
+                p.length,
+                "weeks,",
+                i.length,
+                "injections",
+              );
               sendResponse({ weeks: p, injections: i });
             } else {
+              console.log("[Background] GET_STATUS: no slug found");
               sendResponse({ weeks: [], injections: [] });
             }
             break;
@@ -76,11 +99,14 @@ export default defineBackground(() => {
   async function handleDetectStructure(tabId?: number): Promise<{
     courseSlug: string;
     courseName: string;
-    weeks: { label: string; videoCount: number }[];
+    weeks: { label: string; videoCount: number; readingCount: number }[];
   }> {
     if (!tabId) {
-      const tabs = await chrome.tabs.query({ url: "*://*.coursera.org/*" });
-      tabId = tabs[0]?.id;
+      const allTabs = await chrome.tabs.query({});
+      const courseraTab = allTabs.find(
+        (t) => t.url?.includes("coursera.org/learn/") || t.url?.includes("coursera.org/specializations/"),
+      );
+      tabId = courseraTab?.id;
     }
     if (!tabId) {
       return { courseSlug: "", courseName: "", weeks: [] };
@@ -105,8 +131,11 @@ export default defineBackground(() => {
   }) {
     let tabId = msg.tabId;
     if (!tabId) {
-      const tabs = await chrome.tabs.query({ url: "*://*.coursera.org/*" });
-      tabId = tabs[0]?.id;
+      const allTabs = await chrome.tabs.query({});
+      const courseraTab = allTabs.find(
+        (t) => t.url?.includes("coursera.org/learn/") || t.url?.includes("coursera.org/specializations/"),
+      );
+      tabId = courseraTab?.id;
     }
     console.log(
       "[Background] handleExtractWeek tabId=",
@@ -122,7 +151,7 @@ export default defineBackground(() => {
       });
       return;
     }
-    await setProgress(msg.courseSlug, msg.weekLabel, "extracting", 0, 0);
+    await setProgress(msg.courseSlug, msg.weekLabel, "extracting", 0, 0, 0, 0);
     try {
       // First, ensure the content script is injected
       await ensureContentScript(tabId);
@@ -134,8 +163,11 @@ export default defineBackground(() => {
       const result = await chrome.tabs.sendMessage(tabId, msg);
       console.log("[Background] Content script response:", result);
       if (result?.success && result.videos) {
+        const videos: VideoTranscript[] = result.videos || [];
+        const readings: ReadingItem[] = result.readings || [];
         const wt = mergeWeekTranscripts(
-          result.videos,
+          videos,
+          readings,
           msg.weekLabel,
           msg.courseSlug,
           msg.courseName,
@@ -145,8 +177,10 @@ export default defineBackground(() => {
           msg.courseSlug,
           msg.weekLabel,
           "done",
-          result.videos.length,
-          result.videos.length,
+          videos.length,
+          videos.length,
+          readings.length,
+          readings.length,
         );
         emit("WEEK_COMPLETE", { weekLabel: msg.weekLabel, weekTranscript: wt });
       } else {
@@ -154,7 +188,7 @@ export default defineBackground(() => {
       }
     } catch (err) {
       const e = (err as Error).message;
-      await setProgress(msg.courseSlug, msg.weekLabel, "error", 0, 0, e);
+      await setProgress(msg.courseSlug, msg.weekLabel, "error", 0, 0, 0, 0, e);
       emit("EXTRACTION_ERROR", { weekLabel: msg.weekLabel, error: e });
     }
   }
@@ -169,6 +203,20 @@ export default defineBackground(() => {
     const p = list.find((x) => x.weekLabel === msg.weekLabel);
     if (p) {
       p.extractedVideos++;
+      await storage.saveExtractionProgress(slug, list);
+    }
+  }
+
+  async function handleReadingExtracted(msg: {
+    weekLabel: string;
+    reading: ReadingItem;
+  }) {
+    const slug = await getCurrentCourseSlug();
+    if (!slug) return;
+    const list = await storage.getExtractionProgress(slug);
+    const p = list.find((x) => x.weekLabel === msg.weekLabel);
+    if (p) {
+      p.extractedReadings++;
       await storage.saveExtractionProgress(slug, list);
     }
   }
@@ -331,8 +379,11 @@ export default defineBackground(() => {
   }
 
   async function getCurrentCourseSlug(): Promise<string | null> {
-    const tabs = await chrome.tabs.query({ url: "*://*.coursera.org/*" });
-    const url = tabs[0]?.url;
+    const allTabs = await chrome.tabs.query({});
+    const tab = allTabs.find(
+      (t) => t.url?.includes("coursera.org/learn/") || t.url?.includes("coursera.org/specializations/"),
+    );
+    const url = tab?.url;
     if (!url) return null;
     const m =
       url.match(/\/learn\/([^/]+)/) || url.match(/\/specializations\/([^/]+)/);
@@ -417,6 +468,8 @@ export default defineBackground(() => {
     status: ExtractionProgress["status"],
     ev: number,
     tv: number,
+    er: number = 0,
+    tr: number = 0,
     err?: string,
   ) {
     const list = await storage.getExtractionProgress(slug);
@@ -425,12 +478,16 @@ export default defineBackground(() => {
       ex.status = status;
       ex.extractedVideos = ev;
       if (tv > 0) ex.totalVideos = tv;
+      ex.extractedReadings = er;
+      if (tr > 0) ex.totalReadings = tr;
       if (err) ex.error = err;
     } else {
       list.push({
         weekLabel: wl,
         totalVideos: tv,
         extractedVideos: ev,
+        totalReadings: tr,
+        extractedReadings: er,
         status,
         error: err,
       });

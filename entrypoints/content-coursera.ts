@@ -5,10 +5,10 @@ import {
   cleanTranscriptText,
   formatIntoParagraphs,
 } from "@/lib/vtt-parser";
-import type { VideoTranscript } from "@/lib/types";
+import type { VideoTranscript, ReadingItem } from "@/lib/types";
 
 export default defineContentScript({
-  matches: ["*://*.coursera.org/*"],
+  matches: ["*://coursera.org/*", "*://*.coursera.org/*"],
   async main() {
     console.log("[Coursera CS] Content script loaded on", window.location.href);
 
@@ -236,12 +236,11 @@ export default defineContentScript({
       );
       const moduleNames = document.querySelectorAll<HTMLElement>(".css-6ecy9b");
 
-      const weeks: { label: string; videoCount: number }[] = [];
-
-      // Group video links by their parent module container
-      const allModuleContainers = document.querySelectorAll<HTMLElement>(
-        ".css-ijv9ue, [class*='module'], [class*='week'], .cds-AccordionRoot-container",
-      );
+      const weeks: {
+        label: string;
+        videoCount: number;
+        readingCount: number;
+      }[] = [];
 
       // Simpler approach: pair module headings with their names
       const count = Math.min(moduleHeadings.length, moduleNames.length);
@@ -251,18 +250,22 @@ export default defineContentScript({
         const nameText = moduleNames[i]?.textContent?.trim() || "";
         const label = nameText ? `${numText}: ${nameText}` : numText;
 
-        // Count video links within this module's parent container
+        // Count video AND reading links within this module's parent container
         const container = moduleHeadings[i].closest(
           ".css-ijv9ue, [class*='module'], .cds-AccordionRoot-container",
         );
         let videoCount = 0;
+        let readingCount = 0;
         if (container) {
           videoCount = container.querySelectorAll(
             'a[href*="/lecture/"]',
           ).length;
+          readingCount = container.querySelectorAll(
+            'a[href*="/reading/"], a[href*="/supplement/"]',
+          ).length;
         }
 
-        weeks.push({ label, videoCount });
+        weeks.push({ label, videoCount, readingCount });
       }
 
       // Fallback: if no module headings found, try to detect from accordion headers
@@ -277,14 +280,19 @@ export default defineContentScript({
               ".css-ijv9ue, [class*='module'], .cds-AccordionRoot-container",
             );
             let videoCount = 0;
+            let readingCount = 0;
             if (container) {
               videoCount = container.querySelectorAll(
                 'a[href*="/lecture/"]',
+              ).length;
+              readingCount = container.querySelectorAll(
+                'a[href*="/reading/"], a[href*="/supplement/"]',
               ).length;
             }
             weeks.push({
               label: text.replace(/\s+/g, " ").trim(),
               videoCount,
+              readingCount,
             });
           }
         });
@@ -293,7 +301,10 @@ export default defineContentScript({
       return {
         courseSlug: cs,
         courseName: cn,
-        weeks: weeks.length > 0 ? weeks : [{ label: "Week 1", videoCount: 0 }],
+        weeks:
+          weeks.length > 0
+            ? weeks
+            : [{ label: "Week 1", videoCount: 0, readingCount: 0 }],
         isSpecialization:
           window.location.pathname.includes("/specializations/"),
       };
@@ -306,9 +317,11 @@ export default defineContentScript({
     ): Promise<{
       success: boolean;
       videos?: VideoTranscript[];
+      readings?: ReadingItem[];
       error?: string;
     }> {
       const videos: VideoTranscript[] = [];
+      const readings: ReadingItem[] = [];
       console.log(
         "[Coursera CS] === Starting extraction: week=",
         weekLabel,
@@ -317,74 +330,102 @@ export default defineContentScript({
         "===",
       );
       try {
-        // Find all lecture links belonging to this specific module
-        let moduleLinks = getVideosForModule(weekLabel);
+        // Find all content items (videos + readings) in DOM order
+        const contentItems = getContentForModule(weekLabel);
 
-        // Fallback: if module-specific search fails, try grabbing ALL sidebar lecture links
-        if (moduleLinks.length === 0) {
-          console.log(
-            "[Coursera CS] Module-specific search failed, trying fallback: all sidebar links",
-          );
-          moduleLinks = Array.from(
-            document.querySelectorAll<HTMLAnchorElement>(
-              'ul a[href*="/lecture/"], nav a[href*="/lecture/"], [class*="outline"] a[href*="/lecture/"], [class*="nav"] a[href*="/lecture/"]',
-            ),
-          );
-          console.log(
-            `[Coursera CS] Fallback found ${moduleLinks.length} total sidebar links`,
-          );
-        }
-
-        if (moduleLinks.length === 0) {
+        if (contentItems.length === 0) {
           return {
             success: false,
-            error: `No lecture links found for "${weekLabel}". The page structure may have changed. Try refreshing the Coursera page.`,
+            error: `No content links found for "${weekLabel}". Make sure you're on the course page and the sidebar is visible. Try refreshing the Coursera page.`,
           };
         }
 
+        const totalVideos = contentItems.filter(
+          (c) => c.type === "video",
+        ).length;
+        const totalReadings = contentItems.filter(
+          (c) => c.type === "reading",
+        ).length;
         console.log(
-          `[Coursera CS] Found ${moduleLinks.length} videos for "${weekLabel}"`,
+          `[Coursera CS] Found ${contentItems.length} items for "${weekLabel}" (${totalVideos} videos, ${totalReadings} readings)`,
         );
 
-        for (let i = 0; i < moduleLinks.length; i++) {
-          const anchor = moduleLinks[i];
-          console.log(
-            `[Coursera CS]   [${i + 1}/${moduleLinks.length}] Clicking video...`,
-          );
+        let videoIdx = 0;
+        let readingIdx = 0;
 
-          // If the parent module is collapsed, expand it first
+        for (let i = 0; i < contentItems.length; i++) {
+          const item = contentItems[i];
+          const anchor = item.anchor;
+
+          // Ensure module is expanded
           ensureModuleExpanded(anchor);
 
-          // Get the video title before clicking
+          // Get the title before clicking
           const titleEl = anchor.querySelector<HTMLElement>(
             ".css-1bdse57, .css-u7fh1q, [class*='item-name']",
           );
           const title =
             titleEl?.textContent?.trim() ||
             anchor.textContent?.trim() ||
-            `Video ${i + 1}`;
+            (item.type === "video"
+              ? `Video ${videoIdx + 1}`
+              : `Reading ${readingIdx + 1}`);
 
-          // Navigate by clicking the link
+          console.log(
+            `[Coursera CS]   [${i + 1}/${contentItems.length}] ${item.type.toUpperCase()}: "${title}"`,
+          );
+
+          // Click the link to navigate
           anchor.click();
 
-          // Wait for the transcript to load
-          const transcript = await waitForTranscript(15000);
-
-          if (transcript && transcript.length > 20) {
-            console.log(
-              `[Coursera CS]   -> "${title}": ${transcript.length} chars`,
-            );
-            videos.push({ title, text: transcript, index: i });
-            chrome.runtime.sendMessage({
-              type: "EXTRACT_PROGRESS",
-              weekLabel,
-              current: i + 1,
-              total: moduleLinks.length,
-            });
+          if (item.type === "video") {
+            // Wait for transcript to load
+            const transcript = await waitForTranscript(15000);
+            if (transcript && transcript.length > 20) {
+              console.log(
+                `[Coursera CS]   -> Video "${title}": ${transcript.length} chars`,
+              );
+              videos.push({ title, text: transcript, index: i });
+              chrome.runtime.sendMessage({
+                type: "EXTRACT_PROGRESS",
+                weekLabel,
+                current: i + 1,
+                total: contentItems.length,
+              });
+              chrome.runtime.sendMessage({
+                type: "VIDEO_EXTRACTED",
+                weekLabel,
+                transcript: { title, text: transcript, index: i },
+              });
+            } else {
+              console.log(
+                `[Coursera CS]   -> No transcript found for video "${title}", skipping`,
+              );
+            }
           } else {
-            console.log(
-              `[Coursera CS]   -> No transcript found for "${title}", skipping`,
-            );
+            // Wait for reading content to load
+            const readingText = await waitForReadingContent(15000);
+            if (readingText && readingText.length > 20) {
+              console.log(
+                `[Coursera CS]   -> Reading "${title}": ${readingText.length} chars`,
+              );
+              readings.push({ title, text: readingText, index: i });
+              chrome.runtime.sendMessage({
+                type: "EXTRACT_PROGRESS",
+                weekLabel,
+                current: i + 1,
+                total: contentItems.length,
+              });
+              chrome.runtime.sendMessage({
+                type: "READING_EXTRACTED",
+                weekLabel,
+                reading: { title, text: readingText, index: i },
+              });
+            } else {
+              console.log(
+                `[Coursera CS]   -> No content found for reading "${title}", skipping`,
+              );
+            }
           }
 
           // Delay between navigations
@@ -392,13 +433,315 @@ export default defineContentScript({
         }
 
         console.log(
-          `[Coursera CS] === Done: ${videos.length}/${moduleLinks.length} videos extracted ===`,
+          `[Coursera CS] === Done: ${videos.length} videos + ${readings.length} readings extracted ===`,
         );
-        return { success: true, videos };
+        return { success: true, videos, readings };
       } catch (err) {
         console.error("[Coursera CS] Extraction error:", err);
         return { success: false, error: (err as Error).message };
       }
+    }
+
+    /**
+     * Find all content items (videos AND readings) in a specific module,
+     * returning them in the order they appear in the DOM.
+     */
+    function getContentForModule(weekLabel: string): {
+      type: "video" | "reading";
+      anchor: HTMLAnchorElement;
+      domIndex: number;
+    }[] {
+      // Extract current course slug from URL to filter out external links
+      const courseSlug = extractCourseSlug();
+      if (!courseSlug) {
+        console.warn(
+          "[Coursera CS] No course slug found — cannot filter items",
+        );
+        return [];
+      }
+
+      const items: {
+        type: "video" | "reading";
+        anchor: HTMLAnchorElement;
+        domIndex: number;
+      }[] = [];
+      let domIndex = 0;
+      const seen = new Set<string>();
+
+      // Find the DOM container for this specific module/week.
+      // We look for the module heading with matching label, then find
+      // all links within that module's parent container.
+      const moduleContainer = findModuleContainer(weekLabel);
+
+      // Collect links from the module container (or fall back to whole page)
+      const containers = moduleContainer
+        ? [moduleContainer]
+        : Array.from(
+            document.querySelectorAll<HTMLElement>(
+              'nav, [role="navigation"], [class*="nav"], [class*="sidebar"], [class*="outline"], ul',
+            ),
+          );
+
+      for (const container of containers) {
+        const links = container.querySelectorAll<HTMLAnchorElement>("a[href]");
+        for (const anchor of links) {
+          const href = anchor.getAttribute("href") || "";
+          const text = (anchor.textContent || "").trim();
+
+          // Skip empty or very short text
+          if (!text || text.length < 3) continue;
+
+          // Skip links that navigate away from the current course
+          // Must contain the course slug OR be a relative path within the same course
+          if (
+            href.startsWith("http") &&
+            !href.includes(`/learn/${courseSlug}`)
+          ) {
+            continue; // External link
+          }
+          if (href.startsWith("/") && !href.includes(courseSlug)) {
+            continue; // Navigates to a different learn path
+          }
+
+          // Skip utility/admin/navigation links
+          if (
+            /^(home|discussions?|forums?|notes?|resources?|info|announcements?|grades|peer|review|logout|sign|programs?|cohort)/i.test(
+              text,
+            )
+          )
+            continue;
+
+          // Skip links containing program/cohort URLs
+          if (href.includes("/programs/") || href.includes("/cohort/"))
+            continue;
+
+          // Deduplicate
+          if (seen.has(href)) continue;
+          seen.add(href);
+
+          // Determine type
+          const isReading =
+            href.includes("/reading/") ||
+            href.includes("/supplement/") ||
+            /reading|article|document/i.test(text);
+
+          items.push({
+            type: isReading ? "reading" : "video",
+            anchor,
+            domIndex: domIndex++,
+          });
+        }
+
+        // If we found items in the module-specific container, stop
+        if (items.length > 0 && moduleContainer) break;
+      }
+
+      // Fallback: If nothing found with the slug+module filter, look for specific Coursera content patterns
+      if (items.length === 0) {
+        const allLinks = document.querySelectorAll<HTMLAnchorElement>(
+          `a[href*="/learn/${courseSlug}/lecture/"], a[href*="/learn/${courseSlug}/reading/"], a[href*="/learn/${courseSlug}/supplement/"], a[href*="/learn/${courseSlug}/lesson/"], a[data-track-component="nav_item"], a[data-testid="nav-item"], .rc-NavigationItem a`,
+        );
+        for (const anchor of allLinks) {
+          const href = anchor.getAttribute("href") || "";
+          if (
+            seen.has(href) ||
+            href.includes("/programs/") ||
+            href.includes("/cohort/")
+          )
+            continue;
+          seen.add(href);
+          const isReading =
+            href.includes("/reading/") || href.includes("/supplement/");
+          const text = (anchor.textContent || "").trim();
+          if (text && text.length >= 3) {
+            items.push({
+              type: isReading ? "reading" : "video",
+              anchor,
+              domIndex: domIndex++,
+            });
+          }
+        }
+      }
+
+      console.log(
+        `[Coursera CS] getContentForModule("${weekLabel}"): found ${items.length} items (${items.filter((i) => i.type === "video").length}v, ${items.filter((i) => i.type === "reading").length}r), slug=${courseSlug}, moduleContainer=${!!moduleContainer}`,
+      );
+      return items;
+    }
+
+    /**
+     * Find the DOM element that contains all links for a specific module.
+     * Uses the module heading (e.g., "Module 1") to locate the parent container.
+     */
+    function findModuleContainer(weekLabel: string): HTMLElement | null {
+      // Extract module number from label like "Module 1" or "Week 3"
+      const match = weekLabel.match(/(?:Module|Week)\s*(\d+)/i);
+      if (!match) return null;
+      const targetNum = match[1];
+
+      // Find all module headings
+      const headings = document.querySelectorAll<HTMLElement>(
+        '[data-testid="module-number-heading"], [class*="module-number"], [class*="AccordionHeader"]',
+      );
+      for (const heading of headings) {
+        const headingText = heading.textContent?.trim() || "";
+        const headingNum =
+          headingText.match(/Module\s*(\d+)/i)?.[1] ||
+          headingText.match(/Week\s*(\d+)/i)?.[1];
+        if (headingNum !== targetNum) continue;
+
+        // Found the matching heading — walk up to find the parent accordion/module container
+        let parent: Element | null = heading.parentElement;
+        for (let depth = 0; depth < 10 && parent; depth++) {
+          // Check if this parent has lecture/reading links
+          const links = parent.querySelectorAll<HTMLAnchorElement>(
+            'a[href*="/lecture/"], a[href*="/reading/"], a[href*="/supplement/"], a[href*="/lesson/"]',
+          );
+          if (links.length > 0) {
+            return parent as HTMLElement;
+          }
+          parent = parent.parentElement;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Extract text from a reading/supplement page.
+     * Readings are HTML articles — extract visible text from the main content area.
+     */
+    function extractReadingTextFromDOM(): string {
+      // Try the main reading content container first
+      const contentSelectors = [
+        ".rc-ReadingContent",
+        ".reading-content",
+        ".rc-CML",
+        '[data-testid="reading-content"]',
+        ".rc-ItemPage",
+        "main",
+        '[role="main"]',
+        ".content-container",
+      ];
+
+      for (const sel of contentSelectors) {
+        const el = document.querySelector(sel);
+        if (el && el.textContent && el.textContent.trim().length > 30) {
+          return cleanReadingText(el as HTMLElement);
+        }
+      }
+
+      // Fallback: grab all <p>, <li>, <h1>-<h6> from body
+      const textParts: string[] = [];
+      const paragraphs = document.querySelectorAll(
+        "p, li, h1, h2, h3, h4, h5, h6",
+      );
+      paragraphs.forEach((p) => {
+        // Skip hidden elements and navigation items
+        if ((p as HTMLElement).offsetParent === null && p.tagName !== "LI")
+          return;
+        const text = cleanText(p.textContent || "");
+        if (text && text.length > 5) {
+          // Avoid duplicate consecutive text (nested elements)
+          const last = textParts[textParts.length - 1];
+          if (!last || !text.includes(last)) {
+            textParts.push(text);
+          }
+        }
+      });
+
+      return textParts.join("\n\n");
+    }
+
+    function cleanReadingText(el: HTMLElement): string {
+      // Remove script, style, and hidden elements
+      const clone = el.cloneNode(true) as HTMLElement;
+      clone
+        .querySelectorAll(
+          "script, style, [aria-hidden='true'], .hidden, [hidden]",
+        )
+        .forEach((n) => n.remove());
+
+      // Get all text-bearing elements in order
+      const blocks: string[] = [];
+      const walker = document.createTreeWalker(
+        clone,
+        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      );
+
+      let node: Node | null = walker.nextNode();
+      let currentTag = "";
+      let currentText = "";
+
+      while (node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          const tag = (node as Element).tagName.toLowerCase();
+          // Flush accumulated text before heading/paragraph boundaries
+          if (
+            [
+              "h1",
+              "h2",
+              "h3",
+              "h4",
+              "h5",
+              "h6",
+              "p",
+              "li",
+              "br",
+              "hr",
+            ].includes(tag)
+          ) {
+            if (currentText.trim()) {
+              blocks.push(currentText.trim());
+              currentText = "";
+            }
+          }
+          currentTag = tag;
+        } else if (node.nodeType === Node.TEXT_NODE) {
+          const text = cleanText(node.textContent || "");
+          if (text) {
+            if (
+              ["h1", "h2", "h3", "h4", "h5", "h6", "p"].includes(currentTag)
+            ) {
+              blocks.push(text);
+            } else if (currentTag === "li") {
+              blocks.push("• " + text);
+            } else {
+              currentText += (currentText ? " " : "") + text;
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+
+      if (currentText.trim()) {
+        blocks.push(currentText.trim());
+      }
+
+      return blocks.join("\n\n");
+    }
+
+    /** Wait for reading content to appear after clicking a reading link. */
+    async function waitForReadingContent(timeoutMs = 15000): Promise<string> {
+      const start = Date.now();
+      await sleep(800); // Give the SPA a moment to start rendering
+      while (Date.now() - start < timeoutMs) {
+        const text = extractReadingTextFromDOM();
+        if (text && text.length > 30) {
+          console.log(
+            `[Coursera CS] Reading content found: ${text.length} chars after ${Date.now() - start}ms`,
+          );
+          return text;
+        }
+        await sleep(400);
+      }
+      // One last attempt
+      const final = extractReadingTextFromDOM();
+      if (final && final.length > 10) {
+        console.log("[Coursera CS] Reading content found on final attempt");
+        return final;
+      }
+      console.log("[Coursera CS] Reading content timed out");
+      return "";
     }
 
     /**

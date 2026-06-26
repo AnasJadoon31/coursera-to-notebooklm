@@ -8,7 +8,11 @@ export default defineConfig({
     description:
       "Extract Coursera video transcripts by week and inject them into Google NotebookLM as text sources.",
     permissions: ["activeTab", "scripting", "storage", "tabs"],
-    host_permissions: ["*://*.coursera.org/*", "*://*.notebooklm.google.com/*"],
+    host_permissions: [
+      "*://coursera.org/*",
+      "*://*.coursera.org/*",
+      "*://*.notebooklm.google.com/*",
+    ],
     action: {
       default_title: "Coursera to NotebookLM",
     },
